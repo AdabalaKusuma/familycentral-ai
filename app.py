@@ -1,34 +1,75 @@
 """
-app.py  –  Streamlit UI (multi-collection + user-scoped).
+app.py  –  Streamlit UI  (LangGraph-based, multi-collection + user-scoped).
+
+Shows live LangGraph node execution for both ingest and query graphs,
+with animated node progress indicators as each step completes.
 """
 
 import json
+import time
 import streamlit as st
 
 from rag_pipeline import (
-    extract_document,
-    store_document,
+    # graph runners
+    extract_and_store_document,
     store_texts,
     store_json,
-    search_qdrant,
-    generate_answer,
+    search_and_answer,
+    stream_ingest,
+    stream_query,
+    # stats / admin
     get_user_doc_count,
     clear_user_data,
+    # constants
     COLLECTIONS,
+    IngestState,
+    QueryState,
 )
 
-# ── Page config ────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# Page config
+# ══════════════════════════════════════════════════════════════════════════════
+
 st.set_page_config(
-    page_title="RAG Document Assistant",
-    page_icon="📄",
+    page_title="RAG · LangGraph Assistant",
+    page_icon="🔗",
     layout="wide",
 )
 
-# ── Session: user identity ─────────────────────────────────────────────────────
-# In a real app this comes from your auth system (JWT, session cookie, etc.)
-# Here we let the user type their ID at the top.
+# ── Node metadata for progress UI ─────────────────────────────────────────────
 
-st.title("📄 RAG Document Assistant")
+INGEST_NODES = {
+    "classify_document": ("🗂️",  "Classify Document"),
+    "extract_content":   ("🔍",  "Azure Extraction"),
+    "resolve_category":  ("📌",  "Resolve Category"),
+    "mask_and_flatten":  ("🛡️",  "Mask & Flatten"),
+    "embed_and_store":   ("💾",  "Embed & Store"),
+}
+
+QUERY_NODES = {
+    "embed_query":      ("🔢", "Embed Query"),
+    "retrieve_context": ("📚", "Retrieve Context"),
+    "generate_answer":  ("🤖", "Generate Answer"),
+}
+
+
+def render_node_progress(node_order: dict, completed: list[str], active: str | None = None):
+    """Render a horizontal progress strip showing graph node status."""
+    cols = st.columns(len(node_order))
+    for col, (node_key, (icon, label)) in zip(cols, node_order.items()):
+        if node_key in completed:
+            col.success(f"{icon} {label}")
+        elif node_key == active:
+            col.info(f"⏳ {label}")
+        else:
+            col.caption(f"○ {label}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Header + User Identity
+# ══════════════════════════════════════════════════════════════════════════════
+
+st.title("🔗 RAG Document Assistant · LangGraph")
 
 col_title, col_user = st.columns([4, 1])
 with col_user:
@@ -38,27 +79,27 @@ with col_user:
         key="user_id_input",
         help="Each user's documents are stored and retrieved separately.",
     )
-    # Persist in session so it survives reruns
     st.session_state["user_id"] = user_id
 
 with col_title:
     st.caption(
         f"Logged in as **{user_id}** · "
-        "Upload documents, paste JSON, or add text — then ask questions!"
+        "Powered by **LangGraph** state machines — watch each node execute live!"
     )
 
 if not user_id.strip():
     st.error("Please enter a User ID to continue.")
     st.stop()
 
-# ── Per-user doc counts ────────────────────────────────────────────────────────
 user_counts = get_user_doc_count(user_id)
 
-# ── Sidebar ────────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# Sidebar
+# ══════════════════════════════════════════════════════════════════════════════
+
 with st.sidebar:
     st.header(f"📂 Data for **{user_id}**")
 
-    # Mini metrics per collection
     m1, m2 = st.columns(2)
     m1.metric("🏥 Health",    user_counts["health"])
     m2.metric("🧾 Invoice",   user_counts["invoice"])
@@ -66,6 +107,17 @@ with st.sidebar:
     m3.metric("🛡️ Insurance", user_counts["insurance"])
     m4.metric("📁 General",   user_counts["general"])
     st.info(f"Total: **{user_counts['total']}** documents")
+
+    st.divider()
+
+    # ── LangGraph legend ──────────────────────────────────────────────────────
+    with st.expander("🔗 LangGraph Pipelines", expanded=False):
+        st.markdown("**Ingest graph**")
+        for icon, label in INGEST_NODES.values():
+            st.caption(f"{icon} {label}")
+        st.markdown("**Query graph**")
+        for icon, label in QUERY_NODES.values():
+            st.caption(f"{icon} {label}")
 
     st.divider()
 
@@ -85,7 +137,6 @@ with st.sidebar:
                 "insurance": "🛡️ Insurance Policy",
                 "id":        "🪪 ID / Passport (Standard tier)",
             }[x],
-            help="'Auto' classifies the document by its content automatically.",
         )
 
         uploaded_file = st.file_uploader(
@@ -97,30 +148,61 @@ with st.sidebar:
             st.info(f"**{uploaded_file.name}** ({uploaded_file.type})")
 
             if st.button("🔍 Extract & Store", use_container_width=True, type="primary"):
-                with st.spinner("Sending to Azure Document Intelligence…"):
-                    try:
-                        file_bytes = uploaded_file.read()
-                        extracted  = extract_document(file_bytes, doc_type)
 
-                        if not extracted:
-                            st.error("No content could be extracted.")
-                        else:
-                            collection, category, count, flat = store_document(
-                                extracted,
-                                user_id=user_id,
-                                filename=uploaded_file.name,
-                                doc_type=doc_type,
-                            )
-                            st.success(
-                                f"✅ Stored **{count}** point(s) in "
-                                f"**{collection}** (detected: *{category}*)"
-                            )
+                st.markdown("**🔗 Ingest Graph — live node progress**")
+                progress_placeholder = st.empty()
+                completed_nodes: list[str] = []
+
+                initial: IngestState = {
+                    "file_bytes":        uploaded_file.read(),
+                    "doc_type":          doc_type,
+                    "user_id":           user_id,
+                    "filename":          uploaded_file.name,
+                    "raw_texts":         None,
+                    "raw_json":          None,
+                    "category":          None,
+                    "extracted":         None,
+                    "category_resolved": None,
+                    "collection":        None,
+                    "flat_text":         None,
+                    "masked_text":       None,
+                    "stored_count":      0,
+                    "error":             None,
+                    "node_trace":        [],
+                }
+
+                final_state = None
+                try:
+                    for node_name, snapshot in stream_ingest(initial):
+                        final_state = snapshot
+                        with progress_placeholder.container():
+                            render_node_progress(INGEST_NODES, completed_nodes, active=node_name)
+
+                        time.sleep(0.15)   # brief pause so user can see the active highlight
+                        completed_nodes.append(node_name)
+
+                        with progress_placeholder.container():
+                            render_node_progress(INGEST_NODES, completed_nodes)
+
+                    # Final render (all done)
+                    with progress_placeholder.container():
+                        render_node_progress(INGEST_NODES, list(INGEST_NODES.keys()))
+
+                    if final_state and final_state.get("error"):
+                        st.error(f"Error: {final_state['error']}")
+                    elif final_state:
+                        st.success(
+                            f"✅ Stored **{final_state.get('stored_count', 0)}** point(s) in "
+                            f"**{final_state.get('collection')}** "
+                            f"(detected: *{final_state.get('category_resolved')}*)"
+                        )
+                        if final_state.get("extracted"):
                             st.subheader("📋 Extracted JSON")
-                            st.json(extracted)
-                            st.rerun()
+                            st.json(final_state["extracted"])
+                        st.rerun()
 
-                    except Exception as exc:
-                        st.error(f"Error: {exc}")
+                except Exception as exc:
+                    st.error(f"Error: {exc}")
 
     # ── Tab 2: JSON ───────────────────────────────────────────────────────────
     with tab2:
@@ -147,13 +229,27 @@ with st.sidebar:
         if st.button("➕ Add JSON", use_container_width=True):
             if json_text.strip():
                 try:
-                    data         = json.loads(json_text)
-                    count, texts = store_json(data, user_id=user_id, category=json_category)
-                    st.success(f"✅ Added {count} record(s) to **{COLLECTIONS[json_category]}**!")
-                    with st.expander("Stored as"):
-                        for t in texts:
-                            st.code(t)
-                    st.rerun()
+                    data = json.loads(json_text)
+
+                    with st.spinner("Running ingest graph…"):
+                        final_state = store_json(
+                            data=data,
+                            user_id=user_id,
+                            category=json_category,
+                        )
+
+                    st.markdown("**🔗 Nodes executed:**  " +
+                                " → ".join(final_state.get("node_trace", [])))
+
+                    if final_state.get("error"):
+                        st.error(final_state["error"])
+                    else:
+                        st.success(
+                            f"✅ Added {final_state.get('stored_count', 0)} record(s) "
+                            f"to **{final_state.get('collection')}**!"
+                        )
+                        st.rerun()
+
                 except json.JSONDecodeError as exc:
                     st.error(f"Invalid JSON: {exc}")
 
@@ -182,13 +278,25 @@ with st.sidebar:
         if st.button("➕ Add Text", use_container_width=True):
             if text_input.strip():
                 lines = [l.strip() for l in text_input.strip().splitlines() if l.strip()]
-                count = store_texts(lines, user_id=user_id, category=text_category)
-                st.success(f"✅ Added {count} document(s)!")
-                st.rerun()
+
+                with st.spinner("Running ingest graph…"):
+                    final_state = store_texts(
+                        texts=lines,
+                        user_id=user_id,
+                        category=text_category,
+                    )
+
+                st.markdown("**🔗 Nodes executed:**  " +
+                            " → ".join(final_state.get("node_trace", [])))
+
+                if final_state.get("error"):
+                    st.error(final_state["error"])
+                else:
+                    st.success(f"✅ Added {final_state.get('stored_count', 0)} document(s)!")
+                    st.rerun()
 
     st.divider()
 
-    # ── Clear user data ───────────────────────────────────────────────────────
     with st.expander("⚠️ Danger Zone"):
         st.warning(f"This will delete ALL documents for **{user_id}**.")
         if st.button("🗑️ Clear My Documents", use_container_width=True, type="secondary"):
@@ -197,14 +305,14 @@ with st.sidebar:
             st.rerun()
 
 
-# ── Chat area ──────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# Chat area
+# ══════════════════════════════════════════════════════════════════════════════
 
-# Reset chat history when user_id changes
 if st.session_state.get("last_user_id") != user_id:
-    st.session_state["messages"]      = []
-    st.session_state["last_user_id"]  = user_id
+    st.session_state["messages"]     = []
+    st.session_state["last_user_id"] = user_id
 
-# Search scope selector above chat
 search_scope = st.radio(
     "🔎 Search in",
     options=["all"] + list(COLLECTIONS.keys()),
@@ -225,18 +333,22 @@ for msg in st.session_state.get("messages", []):
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
+        if "node_trace" in msg and msg["role"] == "assistant":
+            st.caption("🔗 **Graph nodes:** " + " → ".join(msg["node_trace"]))
+
         if "context" in msg:
             with st.expander("📄 Retrieved Context"):
                 for i, doc in enumerate(msg["context"], 1):
                     c1, c2, c3, c4 = st.columns([3, 1, 1, 1])
                     c1.write(f"**Result {i}**")
                     c2.write(f"Score: `{doc['score']}`")
-                    c3.write(f"Type: `{doc.get('doc_type','?')}`")
-                    c4.write(f"Coll: `{doc.get('collection','?')}`")
+                    c3.write(f"Type: `{doc.get('doc_type', '?')}`")
+                    c4.write(f"Coll: `{doc.get('collection', '?')}`")
                     if doc.get("original_json"):
                         st.json(doc["original_json"])
                     else:
                         st.write(f"> {doc['text']}")
+
 
 # New message
 if prompt := st.chat_input(f"Ask {user_id}'s documents anything…"):
@@ -251,16 +363,50 @@ if prompt := st.chat_input(f"Ask {user_id}'s documents anything…"):
         category_filter = None if search_scope == "all" else search_scope
 
         with st.chat_message("assistant"):
-            with st.spinner("Searching your documents…"):
-                context = search_qdrant(
-                    prompt,
-                    user_id=user_id,
-                    top_k=5,
-                    category=category_filter,
-                )
 
-            with st.spinner("Generating answer…"):
-                answer = generate_answer(prompt, context)
+            # ── Live query graph progress ─────────────────────────────────────
+            st.markdown("**🔗 Query Graph — live node progress**")
+            query_progress = st.empty()
+            completed_query_nodes: list[str] = []
+            final_query_state = None
+
+            initial_q: QueryState = {
+                "query":      prompt,
+                "user_id":    user_id,
+                "top_k":      5,
+                "category":   category_filter,
+                "embedding":  None,
+                "context":    [],
+                "answer":     None,
+                "error":      None,
+                "node_trace": [],
+            }
+
+            try:
+                for node_name, snapshot in stream_query(initial_q):
+                    final_query_state = snapshot
+                    with query_progress.container():
+                        render_node_progress(
+                            QUERY_NODES,
+                            completed_query_nodes,
+                            active=node_name,
+                        )
+                    time.sleep(0.1)
+                    completed_query_nodes.append(node_name)
+                    with query_progress.container():
+                        render_node_progress(QUERY_NODES, completed_query_nodes)
+
+                # All nodes done
+                with query_progress.container():
+                    render_node_progress(QUERY_NODES, list(QUERY_NODES.keys()))
+
+            except Exception as exc:
+                st.error(f"Graph error: {exc}")
+                final_query_state = None
+
+            answer    = final_query_state.get("answer", "I don't have enough information.") if final_query_state else "Error running graph."
+            context   = final_query_state.get("context", [])    if final_query_state else []
+            node_trace = final_query_state.get("node_trace", []) if final_query_state else []
 
             st.markdown(answer)
 
@@ -269,15 +415,16 @@ if prompt := st.chat_input(f"Ask {user_id}'s documents anything…"):
                     c1, c2, c3, c4 = st.columns([3, 1, 1, 1])
                     c1.write(f"**Result {i}**")
                     c2.write(f"Score: `{doc['score']}`")
-                    c3.write(f"Type: `{doc.get('doc_type','?')}`")
-                    c4.write(f"Coll: `{doc.get('collection','?')}`")
+                    c3.write(f"Type: `{doc.get('doc_type', '?')}`")
+                    c4.write(f"Coll: `{doc.get('collection', '?')}`")
                     if doc.get("original_json"):
                         st.json(doc["original_json"])
                     else:
                         st.write(f"> {doc['text']}")
 
         st.session_state["messages"].append({
-            "role":    "assistant",
-            "content": answer,
-            "context": context,
+            "role":       "assistant",
+            "content":    answer,
+            "context":    context,
+            "node_trace": node_trace,
         })

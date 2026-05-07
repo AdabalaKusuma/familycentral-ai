@@ -1,5 +1,17 @@
 """
-rag_pipeline.py  –  Multi-collection, user-scoped RAG pipeline.
+rag_pipeline.py  –  LangGraph-based multi-collection, user-scoped RAG pipeline.
+
+Graph Nodes:
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  INGEST GRAPH                    QUERY GRAPH                        │
+  │  classify_document               embed_query                        │
+  │       ↓                               ↓                            │
+  │  extract_content              retrieve_context                      │
+  │       ↓                               ↓                            │
+  │  mask_and_flatten              generate_answer                      │
+  │       ↓                                                             │
+  │  embed_and_store                                                    │
+  └─────────────────────────────────────────────────────────────────────┘
 
 Collections:
   rag_health      → medical reports, prescriptions, health slips
@@ -15,12 +27,17 @@ import os
 import json
 import uuid
 import re
+from typing import Optional, Any, TypedDict, Annotated
 from dotenv import load_dotenv
+
+from langgraph.graph import StateGraph, END
+from langgraph.graph.message import add_messages
+
 from sentence_transformers import SentenceTransformer
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance, VectorParams, PointStruct,
-    Filter, FieldCondition, MatchValue
+    Filter, FieldCondition, MatchValue,
 )
 from azure.ai.documentintelligence import DocumentIntelligenceClient
 from azure.core.credentials import AzureKeyCredential
@@ -31,7 +48,6 @@ load_dotenv()
 
 VECTOR_SIZE = 1024
 
-# Collection names per document category
 COLLECTIONS = {
     "health":    "rag_health",
     "invoice":   "rag_invoice",
@@ -39,18 +55,15 @@ COLLECTIONS = {
     "general":   "rag_general",
 }
 
-# Azure model per doc_type (Free tier: layout/read only; Standard: all)
 AZURE_MODEL_MAP = {
     "health":    "prebuilt-layout",
     "invoice":   "prebuilt-invoice",
     "insurance": "prebuilt-layout",
     "general":   "prebuilt-layout",
     "auto":      "prebuilt-layout",
-    # IDs / passports (Standard tier)
     "id":        "prebuilt-idDocument",
 }
 
-# Keywords used to auto-classify a document into a category
 CATEGORY_KEYWORDS = {
     "health": [
         "diagnosis", "prescription", "patient", "doctor", "hospital",
@@ -81,7 +94,6 @@ qdrant = QdrantClient(
     port=int(os.getenv("QDRANT_PORT", "6333")),
 )
 
-# Ensure all collections exist on startup
 for _name in COLLECTIONS.values():
     if not qdrant.collection_exists(_name):
         qdrant.create_collection(
@@ -99,7 +111,51 @@ doc_client = DocumentIntelligenceClient(
 print("[pipeline] Azure Document Intelligence client ready.")
 
 
-# ── Helpers ────────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# State Schemas
+# ══════════════════════════════════════════════════════════════════════════════
+
+class IngestState(TypedDict):
+    """State flowing through the document ingestion graph."""
+    # inputs
+    file_bytes:  Optional[bytes]
+    doc_type:    str                   # auto | health | invoice | insurance | id
+    user_id:     str
+    filename:    str
+    raw_texts:   Optional[list[str]]   # for plain-text or JSON ingestion
+    raw_json:    Optional[Any]         # for JSON ingestion
+    category:    Optional[str]         # explicit category override
+
+    # intermediate / outputs
+    extracted:   Optional[dict]        # Azure extraction result
+    category_resolved: Optional[str]   # final resolved category
+    collection:  Optional[str]         # Qdrant collection name
+    flat_text:   Optional[str]
+    masked_text: Optional[str]
+    stored_count: int
+    error:       Optional[str]
+    node_trace:  list[str]             # which nodes ran (for UI streaming)
+
+
+class QueryState(TypedDict):
+    """State flowing through the query / answer graph."""
+    # inputs
+    query:    str
+    user_id:  str
+    top_k:    int
+    category: Optional[str]
+
+    # intermediate / outputs
+    embedding:   Optional[list[float]]
+    context:     list[dict]
+    answer:      Optional[str]
+    error:       Optional[str]
+    node_trace:  list[str]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Shared Helpers
+# ══════════════════════════════════════════════════════════════════════════════
 
 def mask_sensitive_text(text: str) -> str:
     if not text:
@@ -128,57 +184,25 @@ def dict_to_flat_text(data: dict) -> str:
 
 
 def auto_classify(text: str) -> str:
-    """
-    Score extracted text against keyword lists.
-    Returns the best-matching category or 'general' if nothing matches well.
-    """
     text_lower = text.lower()
     scores = {category: 0 for category in CATEGORY_KEYWORDS}
-
     for category, keywords in CATEGORY_KEYWORDS.items():
         for kw in keywords:
             if kw in text_lower:
                 scores[category] += 1
-
     best       = max(scores, key=scores.get)
     best_score = scores[best]
-
     print(f"[pipeline] Auto-classify scores: {scores} → '{best}' (score={best_score})")
     return best if best_score >= 2 else "general"
 
 
-def resolve_collection(doc_type: str, extracted_text: str = "") -> str:
-    """
-    Map a doc_type string to a Qdrant collection name.
-    If doc_type is 'auto', classify using keywords.
-    """
-    if doc_type == "auto":
-        category = auto_classify(extracted_text)
-    elif doc_type in COLLECTIONS:
-        category = doc_type
-    else:
-        category = "general"
-
-    collection = COLLECTIONS[category]
-    print(f"[pipeline] Routing doc_type='{doc_type}' → collection='{collection}'")
-    return collection, category
-
-
 def user_filter(user_id: str) -> Filter:
-    """Build a Qdrant filter that restricts results to a single user."""
     return Filter(
         must=[FieldCondition(key="user_id", match=MatchValue(value=user_id))]
     )
 
 
-# ── Core: embed & store ────────────────────────────────────────────────────────
-
-def embed_and_store(
-    texts: list,
-    payloads: list,
-    collection_name: str,
-) -> int:
-    """Encode texts and upsert into the specified collection."""
+def _embed_and_store(texts: list, payloads: list, collection_name: str) -> int:
     if not texts:
         return 0
     embeddings = embedding_model.encode(texts, normalize_embeddings=True)
@@ -194,16 +218,43 @@ def embed_and_store(
     return len(points)
 
 
-# ── Azure extraction ───────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# INGEST GRAPH  –  Nodes
+# ══════════════════════════════════════════════════════════════════════════════
 
-def extract_document(file_bytes: bytes, doc_type: str = "auto") -> dict:
+def node_classify_document(state: IngestState) -> IngestState:
     """
-    Extract structured data from file_bytes via Azure Document Intelligence.
-    Falls back through prebuilt-layout → prebuilt-read on model errors.
+    Determine the target collection.
+    For file ingestion: defer until after extraction (returns 'pending').
+    For text/JSON ingestion: resolve immediately from the 'category' field.
     """
+    trace = state.get("node_trace", []) + ["classify_document"]
+
+    # Text / JSON paths – category already known
+    if state.get("raw_texts") or state.get("raw_json") is not None:
+        cat = state.get("category") or "general"
+        return {
+            **state,
+            "category_resolved": cat,
+            "collection": COLLECTIONS.get(cat, COLLECTIONS["general"]),
+            "node_trace": trace,
+        }
+
+    # File path – we need extracted text first; mark as pending
+    return {**state, "category_resolved": "pending", "node_trace": trace}
+
+
+def node_extract_content(state: IngestState) -> IngestState:
+    """Call Azure Document Intelligence to extract structured data from file bytes."""
+    trace = state.get("node_trace", []) + ["extract_content"]
+
+    # Skip for non-file ingestion paths
+    if not state.get("file_bytes"):
+        return {**state, "node_trace": trace}
+
+    doc_type  = state.get("doc_type", "auto")
     preferred = AZURE_MODEL_MAP.get(doc_type, "prebuilt-layout")
     chain     = [preferred, "prebuilt-layout", "prebuilt-read"]
-
     seen, models_to_try = set(), []
     for m in chain:
         if m not in seen:
@@ -211,13 +262,12 @@ def extract_document(file_bytes: bytes, doc_type: str = "auto") -> dict:
             seen.add(m)
 
     result, last_error = None, None
-
     for model_id in models_to_try:
         try:
             print(f"[pipeline] Trying Azure model: {model_id}")
             poller = doc_client.begin_analyze_document(
                 model_id=model_id,
-                body=file_bytes,
+                body=state["file_bytes"],
                 content_type="application/octet-stream",
             )
             result = poller.result()
@@ -228,14 +278,14 @@ def extract_document(file_bytes: bytes, doc_type: str = "auto") -> dict:
             last_error = exc
 
     if result is None:
-        raise RuntimeError(
-            f"All Azure models failed. Last error: {last_error}\n"
-            "Free (F0) tier only supports prebuilt-read and prebuilt-layout."
-        )
+        return {
+            **state,
+            "error": f"All Azure models failed. Last error: {last_error}",
+            "node_trace": trace,
+        }
 
     extracted: dict = {}
 
-    # 1) Structured fields (invoices, ID docs)
     if result.documents:
         for doc in result.documents:
             if doc.fields:
@@ -250,7 +300,6 @@ def extract_document(file_bytes: bytes, doc_type: str = "auto") -> dict:
                     if content and content != "None":
                         extracted[field_name] = content.strip()
 
-    # 2) Key-value pairs
     if not extracted and result.key_value_pairs:
         for kv in result.key_value_pairs:
             if kv.key and kv.value:
@@ -259,124 +308,209 @@ def extract_document(file_bytes: bytes, doc_type: str = "auto") -> dict:
                 if key and value:
                     extracted[key] = value
 
-    # 3) Raw text fallback
     if not extracted and result.content:
         extracted["raw_text"] = result.content
 
-    return extracted
+    return {**state, "extracted": extracted, "node_trace": trace}
 
 
-# ── Storage helpers (all require user_id) ─────────────────────────────────────
-
-def store_document(
-    extracted: dict,
-    user_id:   str,
-    filename:  str  = "",
-    doc_type:  str  = "auto",
-) -> tuple:
+def node_resolve_category(state: IngestState) -> IngestState:
     """
-    Flatten extracted dict, auto-route to correct collection, store with user_id.
-    Returns (collection_name, category, points_stored, flat_text).
+    After extraction, resolve the final category and collection.
+    Only relevant for the file-upload path (category_resolved == 'pending').
     """
-    flat    = dict_to_flat_text(extracted)
-    masked  = mask_sensitive_text(flat)
+    trace = state.get("node_trace", []) + ["resolve_category"]
 
-    collection, category = resolve_collection(doc_type, masked)
+    if state.get("category_resolved") != "pending":
+        return {**state, "node_trace": trace}
 
-    payload = {
-        "text":          masked,
-        "original_json": json.dumps(extracted),
-        "type":          "document",
-        "source":        filename,
-        "doc_type":      category,
-        "user_id":       user_id,
+    doc_type  = state.get("doc_type", "auto")
+    extracted = state.get("extracted") or {}
+    flat      = dict_to_flat_text(extracted) if extracted else ""
+
+    if doc_type == "auto":
+        cat = auto_classify(flat)
+    elif doc_type in COLLECTIONS:
+        cat = doc_type
+    else:
+        cat = "general"
+
+    return {
+        **state,
+        "category_resolved": cat,
+        "collection": COLLECTIONS[cat],
+        "node_trace": trace,
     }
-    count = embed_and_store([masked], [payload], collection)
-    return collection, category, count, masked
 
 
-def store_texts(texts: list, user_id: str, category: str = "general") -> int:
-    """Store plain text strings under the given user and category."""
-    collection = COLLECTIONS.get(category, COLLECTIONS["general"])
-    payloads   = [
-        {
-            "text":          t,
-            "original_json": None,
-            "type":          "text",
-            "source":        "manual",
+def node_mask_and_flatten(state: IngestState) -> IngestState:
+    """Flatten extracted dict (or raw texts/JSON) and mask PII."""
+    trace = state.get("node_trace", []) + ["mask_and_flatten"]
+
+    # ── File path ──────────────────────────────────────────────────────────
+    if state.get("extracted"):
+        flat   = dict_to_flat_text(state["extracted"])
+        masked = mask_sensitive_text(flat)
+        return {**state, "flat_text": flat, "masked_text": masked, "node_trace": trace}
+
+    # ── JSON path ──────────────────────────────────────────────────────────
+    if state.get("raw_json") is not None:
+        items  = state["raw_json"] if isinstance(state["raw_json"], list) else [state["raw_json"]]
+        texts  = []
+        for item in items:
+            if isinstance(item, dict):
+                texts.append(mask_sensitive_text(dict_to_flat_text(item)))
+        return {**state, "masked_text": "\n".join(texts), "node_trace": trace}
+
+    # ── Text path ──────────────────────────────────────────────────────────
+    if state.get("raw_texts"):
+        masked_lines = [mask_sensitive_text(t) for t in state["raw_texts"]]
+        return {**state, "masked_text": "\n".join(masked_lines), "node_trace": trace}
+
+    return {**state, "node_trace": trace}
+
+
+def node_embed_and_store(state: IngestState) -> IngestState:
+    """Encode text(s) and upsert into the correct Qdrant collection."""
+    trace = state.get("node_trace", []) + ["embed_and_store"]
+
+    if state.get("error"):
+        return {**state, "node_trace": trace}
+
+    collection = state.get("collection") or COLLECTIONS["general"]
+    user_id    = state["user_id"]
+    category   = state.get("category_resolved", "general")
+    count      = 0
+
+    # ── File path ──────────────────────────────────────────────────────────
+    if state.get("masked_text") and state.get("extracted"):
+        masked   = state["masked_text"]
+        payload  = {
+            "text":          masked,
+            "original_json": json.dumps(state["extracted"]),
+            "type":          "document",
+            "source":        state.get("filename", ""),
             "doc_type":      category,
             "user_id":       user_id,
         }
-        for t in texts
-    ]
-    return embed_and_store(texts, payloads, collection)
+        count = _embed_and_store([masked], [payload], collection)
+
+    # ── JSON path ──────────────────────────────────────────────────────────
+    elif state.get("raw_json") is not None:
+        items   = state["raw_json"] if isinstance(state["raw_json"], list) else [state["raw_json"]]
+        texts, payloads = [], []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            masked = mask_sensitive_text(dict_to_flat_text(item))
+            texts.append(masked)
+            payloads.append({
+                "text":          masked,
+                "original_json": json.dumps(item),
+                "type":          "json",
+                "source":        "manual",
+                "doc_type":      category,
+                "user_id":       user_id,
+            })
+        count = _embed_and_store(texts, payloads, collection)
+
+    # ── Text path ──────────────────────────────────────────────────────────
+    elif state.get("raw_texts"):
+        texts    = state["raw_texts"]
+        payloads = [
+            {
+                "text":          mask_sensitive_text(t),
+                "original_json": None,
+                "type":          "text",
+                "source":        "manual",
+                "doc_type":      category,
+                "user_id":       user_id,
+            }
+            for t in texts
+        ]
+        count = _embed_and_store(texts, payloads, collection)
+
+    return {**state, "stored_count": count, "node_trace": trace}
 
 
-def store_json(data, user_id: str, category: str = "general") -> tuple:
-    """Store JSON records under the given user and category."""
-    collection = COLLECTIONS.get(category, COLLECTIONS["general"])
-    items      = data if isinstance(data, list) else [data]
-    texts, payloads = [], []
+# ── Conditional edge: skip extraction if no file bytes ────────────────────────
 
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        flat   = dict_to_flat_text(item)
-        masked = mask_sensitive_text(flat)
-        texts.append(masked)
-        payloads.append({
-            "text":          masked,
-            "original_json": json.dumps(item),
-            "type":          "json",
-            "source":        "manual",
-            "doc_type":      category,
-            "user_id":       user_id,
-        })
-
-    count = embed_and_store(texts, payloads, collection)
-    return count, texts
+def should_extract(state: IngestState) -> str:
+    return "extract_content" if state.get("file_bytes") else "mask_and_flatten"
 
 
-# ── Search (always filtered by user_id) ───────────────────────────────────────
+# ── Build INGEST graph ─────────────────────────────────────────────────────────
 
-def search_qdrant(
-    query:      str,
-    user_id:    str,
-    top_k:      int  = 5,
-    category:   str  = None,   # None = search all collections
-) -> list:
-    """
-    Search for query across collection(s), restricted to user_id.
+def _build_ingest_graph() -> Any:
+    g = StateGraph(IngestState)
 
-    If category is given, search only that collection.
-    Otherwise search all 4 collections and merge by score.
-    """
-    prefixed  = f"Represent this sentence for searching relevant passages: {query}"
+    g.add_node("classify_document",  node_classify_document)
+    g.add_node("extract_content",    node_extract_content)
+    g.add_node("resolve_category",   node_resolve_category)
+    g.add_node("mask_and_flatten",   node_mask_and_flatten)
+    g.add_node("embed_and_store",    node_embed_and_store)
+
+    g.set_entry_point("classify_document")
+
+    # classify → branch (extract for files, skip for text/json)
+    g.add_conditional_edges(
+        "classify_document",
+        should_extract,
+        {
+            "extract_content": "extract_content",
+            "mask_and_flatten": "mask_and_flatten",
+        },
+    )
+
+    g.add_edge("extract_content",  "resolve_category")
+    g.add_edge("resolve_category", "mask_and_flatten")
+    g.add_edge("mask_and_flatten", "embed_and_store")
+    g.add_edge("embed_and_store",  END)
+
+    return g.compile()
+
+
+ingest_graph = _build_ingest_graph()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# QUERY GRAPH  –  Nodes
+# ══════════════════════════════════════════════════════════════════════════════
+
+def node_embed_query(state: QueryState) -> QueryState:
+    """Embed the user query with BGE instruction prefix."""
+    trace = state.get("node_trace", []) + ["embed_query"]
+    prefixed  = f"Represent this sentence for searching relevant passages: {state['query']}"
     embedding = embedding_model.encode(prefixed, normalize_embeddings=True)
-    qfilter   = user_filter(user_id)
+    return {**state, "embedding": embedding.tolist(), "node_trace": trace}
 
-    if category and category in COLLECTIONS:
-        collections_to_search = {category: COLLECTIONS[category]}
-    else:
-        collections_to_search = COLLECTIONS
+
+def node_retrieve_context(state: QueryState) -> QueryState:
+    """Search Qdrant across one or all collections, filtered by user_id."""
+    trace   = state.get("node_trace", []) + ["retrieve_context"]
+    qfilter = user_filter(state["user_id"])
+    top_k   = state.get("top_k", 5)
+    cat     = state.get("category")
+
+    collections_to_search = (
+        {cat: COLLECTIONS[cat]} if cat and cat in COLLECTIONS else COLLECTIONS
+    )
 
     all_results = []
-
-    for cat, coll_name in collections_to_search.items():
+    for coll_cat, coll_name in collections_to_search.items():
         try:
             hits = qdrant.query_points(
                 collection_name=coll_name,
-                query=embedding.tolist(),
+                query=state["embedding"],
                 query_filter=qfilter,
                 limit=top_k,
             ).points
-
             for r in hits:
                 all_results.append({
                     "text":          r.payload.get("text"),
                     "score":         round(r.score, 4),
                     "source":        r.payload.get("source", ""),
-                    "doc_type":      r.payload.get("doc_type", cat),
+                    "doc_type":      r.payload.get("doc_type", coll_cat),
                     "collection":    coll_name,
                     "user_id":       r.payload.get("user_id"),
                     "page":          r.payload.get("page"),
@@ -386,39 +520,204 @@ def search_qdrant(
         except Exception as exc:
             print(f"[pipeline] Search failed in '{coll_name}': {exc}")
 
-    # Sort merged results by score descending, return top_k
     all_results.sort(key=lambda x: x["score"], reverse=True)
-    return all_results[:top_k]
+    return {**state, "context": all_results[:top_k], "node_trace": trace}
 
 
-def generate_answer(query: str, context_docs: list) -> str:
+def node_generate_answer(state: QueryState) -> QueryState:
+    """Generate a grounded answer using Ollama + retrieved context."""
     import ollama
-    context = "\n".join(f"- {doc['text']}" for doc in context_docs)
-    prompt  = (
+
+    trace = state.get("node_trace", []) + ["generate_answer"]
+
+    if not state.get("context"):
+        return {
+            **state,
+            "answer": "I don't have enough information to answer that.",
+            "node_trace": trace,
+        }
+
+    context_str = "\n".join(f"- {doc['text']}" for doc in state["context"])
+    prompt = (
         "You are a helpful assistant. Answer using ONLY the context below.\n"
         "If the answer is not in the context, say \"I don't have enough information.\"\n\n"
-        f"Context:\n{context}\n\nQuestion: {query}\nAnswer:"
+        f"Context:\n{context_str}\n\nQuestion: {state['query']}\nAnswer:"
     )
     response = ollama.chat(
         model="llama3.2",
         messages=[{"role": "user", "content": prompt}],
     )
-    return response["message"]["content"]
+    return {
+        **state,
+        "answer": response["message"]["content"],
+        "node_trace": trace,
+    }
 
 
-# ── Per-user stats ─────────────────────────────────────────────────────────────
+# ── Build QUERY graph ──────────────────────────────────────────────────────────
+
+def _build_query_graph() -> Any:
+    g = StateGraph(QueryState)
+
+    g.add_node("embed_query",       node_embed_query)
+    g.add_node("retrieve_context",  node_retrieve_context)
+    g.add_node("generate_answer",   node_generate_answer)
+
+    g.set_entry_point("embed_query")
+    g.add_edge("embed_query",      "retrieve_context")
+    g.add_edge("retrieve_context", "generate_answer")
+    g.add_edge("generate_answer",  END)
+
+    return g.compile()
+
+
+query_graph = _build_query_graph()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Public API  –  thin wrappers around the graphs
+# ══════════════════════════════════════════════════════════════════════════════
+
+def extract_and_store_document(
+    file_bytes: bytes,
+    user_id:    str,
+    filename:   str  = "",
+    doc_type:   str  = "auto",
+) -> dict:
+    """Run the ingest graph for a file upload. Returns final state."""
+    initial: IngestState = {
+        "file_bytes":        file_bytes,
+        "doc_type":          doc_type,
+        "user_id":           user_id,
+        "filename":          filename,
+        "raw_texts":         None,
+        "raw_json":          None,
+        "category":          None,
+        "extracted":         None,
+        "category_resolved": None,
+        "collection":        None,
+        "flat_text":         None,
+        "masked_text":       None,
+        "stored_count":      0,
+        "error":             None,
+        "node_trace":        [],
+    }
+    return ingest_graph.invoke(initial)
+
+
+def store_texts(texts: list[str], user_id: str, category: str = "general") -> dict:
+    """Run the ingest graph for plain-text documents."""
+    initial: IngestState = {
+        "file_bytes":        None,
+        "doc_type":          "auto",
+        "user_id":           user_id,
+        "filename":          "",
+        "raw_texts":         texts,
+        "raw_json":          None,
+        "category":          category,
+        "extracted":         None,
+        "category_resolved": None,
+        "collection":        None,
+        "flat_text":         None,
+        "masked_text":       None,
+        "stored_count":      0,
+        "error":             None,
+        "node_trace":        [],
+    }
+    return ingest_graph.invoke(initial)
+
+
+def store_json(data, user_id: str, category: str = "general") -> dict:
+    """Run the ingest graph for JSON data."""
+    initial: IngestState = {
+        "file_bytes":        None,
+        "doc_type":          "auto",
+        "user_id":           user_id,
+        "filename":          "",
+        "raw_texts":         None,
+        "raw_json":          data,
+        "category":          category,
+        "extracted":         None,
+        "category_resolved": None,
+        "collection":        None,
+        "flat_text":         None,
+        "masked_text":       None,
+        "stored_count":      0,
+        "error":             None,
+        "node_trace":        [],
+    }
+    return ingest_graph.invoke(initial)
+
+
+def search_and_answer(
+    query:    str,
+    user_id:  str,
+    top_k:    int  = 5,
+    category: str  = None,
+) -> dict:
+    """Run the full query graph (embed → retrieve → generate). Returns final state."""
+    initial: QueryState = {
+        "query":     query,
+        "user_id":   user_id,
+        "top_k":     top_k,
+        "category":  category,
+        "embedding": None,
+        "context":   [],
+        "answer":    None,
+        "error":     None,
+        "node_trace": [],
+    }
+    return query_graph.invoke(initial)
+
+
+def search_only(
+    query:    str,
+    user_id:  str,
+    top_k:    int  = 5,
+    category: str  = None,
+) -> list[dict]:
+    """Embed + retrieve only (no generation). Returns context list."""
+    initial: QueryState = {
+        "query":     query,
+        "user_id":   user_id,
+        "top_k":     top_k,
+        "category":  category,
+        "embedding": None,
+        "context":   [],
+        "answer":    None,
+        "error":     None,
+        "node_trace": [],
+    }
+    # Run only first two nodes
+    state = node_embed_query(initial)
+    state = node_retrieve_context(state)
+    return state["context"]
+
+
+# ── Streaming helper (yields node name + partial state) ───────────────────────
+
+def stream_ingest(initial: IngestState):
+    """Yield (node_name, state_snapshot) tuples as the ingest graph runs."""
+    for step in ingest_graph.stream(initial):
+        for node_name, state_snapshot in step.items():
+            yield node_name, state_snapshot
+
+
+def stream_query(initial: QueryState):
+    """Yield (node_name, state_snapshot) tuples as the query graph runs."""
+    for step in query_graph.stream(initial):
+        for node_name, state_snapshot in step.items():
+            yield node_name, state_snapshot
+
+
+# ── Stats helpers ──────────────────────────────────────────────────────────────
 
 def get_user_doc_count(user_id: str) -> dict:
-    """Return document counts per collection for a specific user."""
-    counts = {}
+    counts  = {}
     qfilter = user_filter(user_id)
     for cat, coll_name in COLLECTIONS.items():
         try:
-            result = qdrant.count(
-                collection_name=coll_name,
-                count_filter=qfilter,
-                exact=True,
-            )
+            result      = qdrant.count(collection_name=coll_name, count_filter=qfilter, exact=True)
             counts[cat] = result.count
         except Exception:
             counts[cat] = 0
@@ -427,7 +726,6 @@ def get_user_doc_count(user_id: str) -> dict:
 
 
 def get_all_doc_counts() -> dict:
-    """Return total document counts per collection (all users)."""
     counts = {}
     for cat, coll_name in COLLECTIONS.items():
         try:
@@ -439,7 +737,6 @@ def get_all_doc_counts() -> dict:
 
 
 def clear_user_data(user_id: str) -> dict:
-    """Delete all points belonging to user_id across all collections."""
     deleted = {}
     for cat, coll_name in COLLECTIONS.items():
         try:
@@ -456,7 +753,6 @@ def clear_user_data(user_id: str) -> dict:
 
 
 def clear_all_collections() -> None:
-    """Drop and recreate all collections (admin only)."""
     for coll_name in COLLECTIONS.values():
         qdrant.delete_collection(coll_name)
         qdrant.create_collection(
